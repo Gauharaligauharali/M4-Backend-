@@ -6,6 +6,8 @@ const fs = require('fs');
 const lib = require('./lib');
 const zapupi = require('./zapupi');
 const adminEvents = require('./admin-events');
+const notificationApi = require('./notification-api');
+const notificationBot = require('./notification-bot');
 const { ApiError, cleanType, cleanRef, isImageId } = require('./util');
 
 const app = express();
@@ -17,6 +19,7 @@ app.use(express.json({ limit: '24kb', type: 'application/json' }));
 // ---- ZapUPI wallet payments (API key stays in Railway environment variables) ----
 app.use('/api/payments/zapupi', zapupi.router);
 app.use('/api/notifications', adminEvents.router);
+app.use('/api/notifications', notificationApi.router);
 
 const uploadLimiter = rateLimit({ windowMs: 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false,
   handler: (req, res) => res.status(429).json({ success: false, error: 'rate_limited', message: 'Too many uploads. Wait a minute' }) });
@@ -88,7 +91,20 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => {
+const httpServer = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Image backend listening on ${PORT}`);
+  notificationBot.start().catch((e) => console.error('Notification worker start FAILED:', e.message));
   lib.deepCheck().then((r) => console.log('Telegram check:', JSON.stringify(r)), (e) => console.error('Telegram check FAILED:', e.message));
 });
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received; stopping notification worker`);
+  notificationBot.stop();
+  httpServer.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+process.once('SIGTERM', () => shutdown('SIGTERM'));
+process.once('SIGINT', () => shutdown('SIGINT'));
