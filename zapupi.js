@@ -5,6 +5,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const lib = require('./lib');
 const { ApiError } = require('./util');
+const referralAuto = require('./referral-auto');
 const { parsePaise, formatRupees, makeGatewayOrderId, validCustomDepositAmount, isLocalOrderId, isZapupiPaymentUrl, amountsMatch } = require('./zapupi-core');
 
 const router = express.Router();
@@ -127,6 +128,9 @@ async function creditOnce(orderId, order, remote) {
     const oldBalance = Number(current.deposited || 0);
     if (!Number.isFinite(oldBalance) || oldBalance < 0) return;
     current.deposited = Math.round((oldBalance + amount) * 100) / 100;
+    if (Object.keys(credited).length === 0 && !current.firstZapupiDepositOrderId) {
+      current.firstZapupiDepositOrderId = orderId;
+    }
     credited[orderId] = true;
     current.zapupiCreditedOrders = credited;
     return current;
@@ -156,11 +160,23 @@ async function creditOnce(orderId, order, remote) {
       id: txnId, type: 'deposit', amount, note: String(order.description || 'ZapUPI wallet top-up').slice(0, 100), ts: now, status: 'success',
     },
   });
+  try {
+    await referralAuto.processVerifiedDeposit(uid, orderId);
+  } catch (e) {
+    // Deposit remains successful. Referral reward is retried by later status/webhook checks.
+    console.error('[Referral] reward processing deferred:', e && e.message ? e.message : 'unknown error');
+  }
   return 'success';
 }
 
 async function reconcileOrder(orderId, order) {
-  if (order.status === 'success' || order.status === 'failed' || order.status === 'test') return order.status;
+  if (order.status === 'success') {
+    // Retry an interrupted referral reward without touching or re-crediting the deposit.
+    try { await referralAuto.processVerifiedDeposit(order.uid, orderId); }
+    catch (e) { console.error('[Referral] reward retry deferred:', e && e.message ? e.message : 'unknown error'); }
+    return 'success';
+  }
+  if (order.status === 'failed' || order.status === 'test') return order.status;
   const statusRequestId = String(order.gatewayOrderId || orderId);
   const result = await zapupiPost('order-status', { zap_key: apiKey(), order_id: statusRequestId });
   const remote = result.data;
