@@ -214,16 +214,37 @@ async function handleMatchChange(id, before, after) {
   }
 }
 
+
 async function handleRoomChange(id, room) {
-  const roomId = safe(room.roomId, 80), roomPass = safe(room.roomPass, 80);
+  const roomId = safe(room.roomId, 80);
+  const roomPass = safe(room.roomPass, 80);
+
   if (!roomId || !roomPass) return;
-  const hash = crypto.createHash('sha256').update(`${roomId}:${roomPass}`).digest('hex').slice(0, 16);
+
+  // Firebase key se actual Game Match ID fetch karo
+  const matchSnap = await db.ref(`matches/${id}`).get();
+  const matchData = matchSnap.val() || {};
+  const gameMatchId = matchCode(id, matchData);
+
+  const hash = crypto.createHash('sha256')
+    .update(`${roomId}:${roomPass}`)
+    .digest('hex')
+    .slice(0, 16);
+
   const uids = await joinedUids(id);
   if (!uids.length) return;
-  await notifyOnce(`room_details_${id}_${hash}`, { target: 'uids', uids, eventType: 'room_details', matchId: id,
+
+  await notifyOnce(`room_details_${id}_${hash}`, {
+    target: 'uids',
+    uids,
+    eventType: 'room_details',
+    matchId: gameMatchId,
     title: '🎮 Room Details Available!',
-    body: `🎮 Aapke Match ki Room Details available hain!\n\n🆔 Match ID: ${id}\n🏠 Room ID: ${roomId}\n🔐 Password: ${roomPass}\n\n⚡ Match start hone se pehle Room join kar lein!`, sensitive: true });
+    body: `🎮 Aapke Match ki Room Details available hain!\n\n🆔 Match ID: ${gameMatchId}\n🏠 Room ID: ${roomId}\n🔐 Password: ${roomPass}\n\n⚡ Match start hone se pehle Room join kar lein!`,
+    sensitive: true
+  });
 }
+
 
 async function handleDeposit(id, before, after) {
   if (before.status === after.status) return;
