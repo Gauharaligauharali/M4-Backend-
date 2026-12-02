@@ -5,6 +5,7 @@ const rateLimit = require('express-rate-limit');
 const fs = require('fs');
 const lib = require('./lib');
 const zapupi = require('./zapupi');
+const referralAuto = require('./referral-auto');
 const adminEvents = require('./admin-events');
 const notificationApi = require('./notification-api');
 const notificationBot = require('./notification-bot');
@@ -18,6 +19,7 @@ app.use(express.json({ limit: '24kb', type: 'application/json' }));
 
 // ---- ZapUPI wallet payments (API key stays in Railway environment variables) ----
 app.use('/api/payments/zapupi', zapupi.router);
+app.use('/api/referrals', referralAuto.router);
 app.use('/api/notifications', adminEvents.router);
 app.use('/api/notifications', notificationApi.router);
 
