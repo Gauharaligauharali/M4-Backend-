@@ -5,10 +5,12 @@ const rateLimit = require('express-rate-limit');
 const fs = require('fs');
 const lib = require('./lib');
 const zapupi = require('./zapupi');
-const referralAuto = require('./referral-auto');
 const adminEvents = require('./admin-events');
 const notificationApi = require('./notification-api');
 const notificationBot = require('./notification-bot');
+const automationScheduler = require('./automation-scheduler');
+const securityMonitor = require('./security-monitor');
+const supportBot = require('./support-bot');
 const { ApiError, cleanType, cleanRef, isImageId } = require('./util');
 
 const app = express();
@@ -19,7 +21,6 @@ app.use(express.json({ limit: '24kb', type: 'application/json' }));
 
 // ---- ZapUPI wallet payments (API key stays in Railway environment variables) ----
 app.use('/api/payments/zapupi', zapupi.router);
-app.use('/api/referrals', referralAuto.router);
 app.use('/api/notifications', adminEvents.router);
 app.use('/api/notifications', notificationApi.router);
 
@@ -96,6 +97,9 @@ const PORT = process.env.PORT || 3000;
 const httpServer = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Image backend listening on ${PORT}`);
   notificationBot.start().catch((e) => console.error('Notification worker start FAILED:', e.message));
+  automationScheduler.start();
+  securityMonitor.start();
+  supportBot.start();
   lib.deepCheck().then((r) => console.log('Telegram check:', JSON.stringify(r)), (e) => console.error('Telegram check FAILED:', e.message));
 });
 
@@ -105,6 +109,9 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log(`${signal} received; stopping notification worker`);
   notificationBot.stop();
+  automationScheduler.stop();
+  securityMonitor.stop();
+  supportBot.stop();
   httpServer.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 10000).unref();
 }
