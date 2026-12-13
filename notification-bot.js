@@ -9,7 +9,8 @@ const BRAND = process.env.NOTIFICATION_BRAND || 'eSport Arena';
 const ENABLED = String(process.env.NOTIFICATION_BOT_ENABLED || 'true').toLowerCase() !== 'false';
 const POLL_MS = Math.max(10000, Number(process.env.NOTIFICATION_POLL_MS || 60000));
 const ADMIN_IDS = new Set(String(process.env.TELEGRAM_ADMIN_IDS || '').split(',').map(x => x.trim()).filter(Boolean));
-const NOTIFICATION_BOT_TOKEN = process.env.NOTIFICATION_BOT_TOKEN;
+const NOTIFICATION_BOT_TOKEN = String(process.env.NOTIFICATION_BOT_TOKEN || '')
+  .trim().replace(/^['"]|['"]$/g, '').trim();
 let started = false;
 let polling = false;
 let telegramOffset = 0;
@@ -130,7 +131,9 @@ async function joinedUids(matchId) {
 }
 
 async function refundCancelledMatch(matchId, match) {
-  const fee = String(match.type || '').toUpperCase() === 'FREE' ? 0 : Number(match.entryFee || 0);
+  if (String(match.status || '').toLowerCase() !== 'cancelled') return { refunded: 0, players: 0 };
+  const rawFee = match.entryFee ?? match.fee ?? match.joinFee ?? 0;
+  const fee = String(match.type || '').toUpperCase() === 'FREE' ? 0 : Number(rawFee);
   if (!Number.isFinite(fee) || fee <= 0) return { refunded: 0, players: 0 };
   const slotsSnap = await db.ref(`matches/${matchId}/slots`).get();
   const slots = slotsSnap.val() || {};
@@ -138,6 +141,14 @@ async function refundCancelledMatch(matchId, match) {
   for (const slot of Object.values(slots)) {
     const uid = uidOf(slot);
     if (uid) counts.set(uid, (counts.get(uid) || 0) + 1);
+  }
+  // Legacy matches may have joinedByUser records even if a slot was removed.
+  // Current join flow allows one slot per player, so use one as a safe fallback.
+  if (!counts.size) {
+    const joinedSnap = await db.ref('joinedByUser').get();
+    for (const [uid, joined] of Object.entries(joinedSnap.val() || {})) {
+      if (joined && joined[matchId] === true) counts.set(uid, 1);
+    }
   }
   let refunded = 0, players = 0;
   for (const [uid, count] of counts) {
@@ -390,9 +401,14 @@ async function attachChildWatcher(path, mapName, onAdded, onChanged) {
 
 async function telegram(method, body) {
   if (!NOTIFICATION_BOT_TOKEN) throw new Error('NOTIFICATION_BOT_TOKEN is not configured');
-  const response = await fetch(`https://api.telegram.org/bot${NOTIFICATION_BOT_TOKEN}/${method}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(35000),
-  });
+  let response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${NOTIFICATION_BOT_TOKEN}/${method}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(35000),
+    });
+  } catch (e) {
+    throw new Error(`Telegram network request failed: ${e.message}`);
+  }
   const data = await response.json();
   if (!response.ok || !data.ok) throw new Error(data.description || `Telegram HTTP ${response.status}`);
   return data.result;
