@@ -238,7 +238,9 @@ async function handleMatchChange(id, before, after) {
         title: '✅ Match Successfully Completed!',
         body: `✅ Match successfully complete ho gaya hai!\n\n🆔 Match ID: ${code}\n🎮 Tournament: ${matchName(after)}\n📌 Status: COMPLETED\n\n🎮 eSport Arena ke saath khelne ke liye Thank You!` });
     } else if (status === 'cancelled') {
-      const refund = await refundCancelledMatch(id, after);
+      let refund = { refunded: 0, players: 0 };
+      try { refund = await refundCancelledMatch(id, after); }
+      catch (e) { console.error(`[NotifyBot] Refund failed for cancelled match ${id}:`, e.message); }
       const uids = await joinedUids(id);
       await notifyOnce(`match_cancelled_${id}`, { target: 'uids', uids, eventType: 'match_cancelled', matchId: code,
         title: '❌ Tournament Cancelled & Refund Processed!', body: `❌ Aapka Tournament cancel kar diya gaya hai!\n\n🆔 Match ID: ${code}\n🎮 Tournament: ${matchName(after)}\n📌 Status: CANCELLED\n💰 Entry fee refund players: ${refund.players}\n\n✅ Refund aapke deposited wallet balance me add kar diya gaya hai.` });
@@ -324,9 +326,6 @@ async function reconcilePersistentState() {
       });
       if (Object.keys(values).length) await db.ref(`notificationBotState/snapshots/${name}`).update(values);
     }
-    for (const [id, value] of Object.entries(matchesSnap.val() || {})) {
-      if (String(value.status || '').toLowerCase() === 'cancelled') await refundCancelledMatch(id, value);
-    }
     await lastRef.set(now);
     console.log('[NotifyBot] Initial Firebase baseline saved; पुराने records पर bulk push नहीं भेजा गया।');
     return;
@@ -361,6 +360,15 @@ async function reconcilePersistentState() {
   };
   for (const [name, snap] of groups) await processGroup(name, snap);
   await lastRef.set(now);
+}
+
+async function reconcileCancelledRefunds() {
+  const snap = await db.ref('matches').get();
+  const jobs = Object.entries(snap.val() || {})
+    .filter(([, value]) => String(value && value.status || '').toLowerCase() === 'cancelled')
+    .map(([id, value]) => refundCancelledMatch(id, value).catch(e =>
+      console.error(`[NotifyBot] Cancelled refund reconciliation failed for ${id}:`, e.message)));
+  await Promise.all(jobs);
 }
 
 async function attachChildWatcher(path, mapName, onAdded, onChanged) {
@@ -462,10 +470,12 @@ async function start() {
     await attachChildWatcher('deposits', 'deposits', async (id, value) => handleDeposit(id, {}, value), handleDeposit);
     await attachChildWatcher('withdrawals', 'withdrawals', async (id, value) => handleWithdrawal(id, {}, value), handleWithdrawal);
     await reconcilePersistentState().catch(e => console.error('[NotifyBot] initial reconcile', e.message));
+    reconcileCancelledRefunds().catch(e => console.error('[NotifyBot] initial refund reconciliation', e.message));
     schedulerTimer = setInterval(() => processQueue().catch(e => console.error('[NotifyBot] scheduler', e.message)), 15000);
     reconcileTimer = setInterval(() => {
       processQueue().catch(e => console.error('[NotifyBot] queue recovery', e.message));
       reconcilePersistentState().catch(e => console.error('[NotifyBot] event reconciliation', e.message));
+      reconcileCancelledRefunds().catch(e => console.error('[NotifyBot] refund reconciliation', e.message));
     }, POLL_MS);
     telegramPollLoop().catch(e => console.error('[NotifyBot] Telegram loop', e.message));
     console.log('[NotifyBot] eSport Arena notification worker started');
