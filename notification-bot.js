@@ -66,7 +66,8 @@ async function sendPayload({ target, uids, title, body, image = '', eventType, m
   let accepted = 0, failed = 0, attempted = 0;
   if (target === 'all') {
     attempted = 1;
-    await admin.messaging().send({ topic: 'all', data, android: { priority: 'high', ttl: 3600000 } });
+    await admin.messaging().send({ topic: 'all', data, notification: { title: data.title, body: data.body },
+      android: { priority: 'high', ttl: 3600000, notification: { channelId: 'clash_default_v2', priority: 'high', sound: 'default' } } });
     accepted = 1;
   } else {
     const targets = await tokensForUids(uids || []);
@@ -75,13 +76,15 @@ async function sendPayload({ target, uids, title, body, image = '', eventType, m
       const batch = targets.slice(i, i + 500);
       const result = await admin.messaging().sendEachForMulticast({
         tokens: batch.map(x => x.token), data,
-        android: { priority: 'high', ttl: 3600000 },
+        notification: { title: data.title, body: data.body },
+        android: { priority: 'high', ttl: 3600000, notification: { channelId: 'clash_default_v2', priority: 'high', sound: 'default' } },
       });
       accepted += result.successCount;
       failed += result.failureCount;
       const removals = [];
       result.responses.forEach((r, ix) => {
         const code = r.error && r.error.code;
+        if (r.error) console.error(`[NotifyBot] FCM failed uid=${batch[ix].uid} code=${code || 'unknown'} message=${safe(r.error.message, 180)}`);
         if (code === 'messaging/registration-token-not-registered' || code === 'messaging/invalid-registration-token')
           removals.push(db.ref(`users/${batch[ix].uid}/fcmToken`).remove().catch(() => {}));
       });
@@ -124,6 +127,41 @@ async function joinedUids(matchId) {
   const snap = await db.ref(`matches/${matchId}/slots`).get();
   const values = snap.val() || {};
   return [...new Set(Object.values(values).map(uidOf).filter(Boolean))];
+}
+
+async function refundCancelledMatch(matchId, match) {
+  const fee = String(match.type || '').toUpperCase() === 'FREE' ? 0 : Number(match.entryFee || 0);
+  if (!Number.isFinite(fee) || fee <= 0) return { refunded: 0, players: 0 };
+  const slotsSnap = await db.ref(`matches/${matchId}/slots`).get();
+  const slots = slotsSnap.val() || {};
+  const counts = new Map();
+  for (const slot of Object.values(slots)) {
+    const uid = uidOf(slot);
+    if (uid) counts.set(uid, (counts.get(uid) || 0) + 1);
+  }
+  let refunded = 0, players = 0;
+  for (const [uid, count] of counts) {
+    const amount = Math.round(fee * count * 100) / 100;
+    if (amount <= 0) continue;
+    const userRef = db.ref(`users/${uid}`);
+    const txRef = db.ref(`transactions/${uid}`).push();
+    const refundId = txRef.key;
+    const result = await userRef.transaction(current => {
+      if (!current) return;
+      const refunds = current.cancelRefunds && typeof current.cancelRefunds === 'object' ? current.cancelRefunds : {};
+      if (refunds[matchId]) return;
+      return {
+        ...current,
+        deposited: Math.round((Number(current.deposited || 0) + amount) * 100) / 100,
+        cancelRefunds: { ...refunds, [matchId]: { amount, transactionId: refundId, createdAt: Date.now() } },
+      };
+    }, undefined, false);
+    if (!result.committed) continue;
+    await txRef.set({ id: refundId, type: 'refund', amount, note: `Refund for cancelled tournament ${matchName(match)} #${safe(match.matchNo, 40)}`, matchId, ts: Date.now(), status: 'success' });
+    refunded += amount;
+    players += 1;
+  }
+  return { refunded, players };
 }
 
 async function cancelReminders(matchId) {
@@ -200,9 +238,10 @@ async function handleMatchChange(id, before, after) {
         title: '✅ Match Successfully Completed!',
         body: `✅ Match successfully complete ho gaya hai!\n\n🆔 Match ID: ${code}\n🎮 Tournament: ${matchName(after)}\n📌 Status: COMPLETED\n\n🎮 eSport Arena ke saath khelne ke liye Thank You!` });
     } else if (status === 'cancelled') {
+      const refund = await refundCancelledMatch(id, after);
       const uids = await joinedUids(id);
       await notifyOnce(`match_cancelled_${id}`, { target: 'uids', uids, eventType: 'match_cancelled', matchId: code,
-        title: '❌ Tournament Cancelled!', body: `❌ Aapka Tournament cancel kar diya gaya hai!\n\n🆔 Match ID: ${code}\n🎮 Tournament: ${matchName(after)}\n📌 Status: CANCELLED\n\nℹ️ More details ke liye App open karein.` });
+        title: '❌ Tournament Cancelled & Refund Processed!', body: `❌ Aapka Tournament cancel kar diya gaya hai!\n\n🆔 Match ID: ${code}\n🎮 Tournament: ${matchName(after)}\n📌 Status: CANCELLED\n💰 Entry fee refund players: ${refund.players}\n\n✅ Refund aapke deposited wallet balance me add kar diya gaya hai.` });
       await cancelReminders(id);
     }
   }
@@ -214,37 +253,16 @@ async function handleMatchChange(id, before, after) {
   }
 }
 
-
 async function handleRoomChange(id, room) {
-  const roomId = safe(room.roomId, 80);
-  const roomPass = safe(room.roomPass, 80);
-
+  const roomId = safe(room.roomId, 80), roomPass = safe(room.roomPass, 80);
   if (!roomId || !roomPass) return;
-
-  // Firebase key se actual Game Match ID fetch karo
-  const matchSnap = await db.ref(`matches/${id}`).get();
-  const matchData = matchSnap.val() || {};
-  const gameMatchId = matchCode(id, matchData);
-
-  const hash = crypto.createHash('sha256')
-    .update(`${roomId}:${roomPass}`)
-    .digest('hex')
-    .slice(0, 16);
-
+  const hash = crypto.createHash('sha256').update(`${roomId}:${roomPass}`).digest('hex').slice(0, 16);
   const uids = await joinedUids(id);
   if (!uids.length) return;
-
-  await notifyOnce(`room_details_${id}_${hash}`, {
-    target: 'uids',
-    uids,
-    eventType: 'room_details',
-    matchId: gameMatchId,
+  await notifyOnce(`room_details_${id}_${hash}`, { target: 'uids', uids, eventType: 'room_details', matchId: id,
     title: '🎮 Room Details Available!',
-    body: `🎮 Aapke Match ki Room Details available hain!\n\n🆔 Match ID: ${gameMatchId}\n🏠 Room ID: ${roomId}\n🔐 Password: ${roomPass}\n\n⚡ Match start hone se pehle Room join kar lein!`,
-    sensitive: true
-  });
+    body: `🎮 Aapke Match ki Room Details available hain!\n\n🆔 Match ID: ${id}\n🏠 Room ID: ${roomId}\n🔐 Password: ${roomPass}\n\n⚡ Match start hone se pehle Room join kar lein!`, sensitive: true });
 }
-
 
 async function handleDeposit(id, before, after) {
   if (before.status === after.status) return;
@@ -300,8 +318,14 @@ async function reconcilePersistentState() {
   if (!lastSeen) {
     for (const [name, snap] of groups) {
       const values = {};
-      snap.forEach(child => { values[child.key] = persistedState(name, snapshotValue(child)); });
+      snap.forEach(child => {
+        const value = snapshotValue(child);
+        values[child.key] = persistedState(name, value);
+      });
       if (Object.keys(values).length) await db.ref(`notificationBotState/snapshots/${name}`).update(values);
+    }
+    for (const [id, value] of Object.entries(matchesSnap.val() || {})) {
+      if (String(value.status || '').toLowerCase() === 'cancelled') await refundCancelledMatch(id, value);
     }
     await lastRef.set(now);
     console.log('[NotifyBot] Initial Firebase baseline saved; पुराने records पर bulk push नहीं भेजा गया।');
