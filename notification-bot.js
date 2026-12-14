@@ -164,7 +164,14 @@ async function refundCancelledMatch(matchId, match) {
     }
     let transactionReason = 'callback-not-run';
     const result = await userRef.transaction(current => {
-      if (!current) { transactionReason = 'current-user-null'; return; }
+      // Admin RTDB transactions can invoke the callback once with a null local
+      // value before the server value is loaded. We already verified this user
+      // exists immediately above, so use that snapshot instead of aborting.
+      if (!current) {
+        current = beforeUser.val();
+        if (!current) { transactionReason = 'current-user-null'; return; }
+        transactionReason = 'using-verified-user-snapshot';
+      }
       const refunds = current.cancelRefunds && typeof current.cancelRefunds === 'object' ? current.cancelRefunds : {};
       if (refunds[matchId]) { transactionReason = 'marker-already-exists'; return; }
       transactionReason = 'crediting-wallet';
