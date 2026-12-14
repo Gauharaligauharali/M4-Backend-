@@ -162,10 +162,12 @@ async function refundCancelledMatch(matchId, match) {
       console.error(`[NotifyBot] Refund skipped: user record missing for uid=${uid} match=${matchId}`);
       continue;
     }
+    let transactionReason = 'callback-not-run';
     const result = await userRef.transaction(current => {
-      if (!current) return;
+      if (!current) { transactionReason = 'current-user-null'; return; }
       const refunds = current.cancelRefunds && typeof current.cancelRefunds === 'object' ? current.cancelRefunds : {};
-      if (refunds[matchId]) return;
+      if (refunds[matchId]) { transactionReason = 'marker-already-exists'; return; }
+      transactionReason = 'crediting-wallet';
       return {
         ...current,
         deposited: Math.round((Number(current.deposited || 0) + amount) * 100) / 100,
@@ -175,7 +177,7 @@ async function refundCancelledMatch(matchId, match) {
     if (!result.committed) {
       const current = result.snapshot && result.snapshot.val ? result.snapshot.val() : {};
       const alreadyMarked = !!(current && current.cancelRefunds && current.cancelRefunds[matchId]);
-      console.error(`[NotifyBot] Refund transaction not committed match=${matchId} uid=${uid} amount=${amount} alreadyMarked=${alreadyMarked}`);
+      console.error(`[NotifyBot] Refund transaction not committed match=${matchId} uid=${uid} amount=${amount} reason=${transactionReason} alreadyMarked=${alreadyMarked}`);
       continue;
     }
     await txRef.set({ id: refundId, type: 'refund', amount, note: `Refund for cancelled tournament ${matchName(match)} #${safe(match.matchNo, 40)}`, matchId, ts: Date.now(), status: 'success' });
