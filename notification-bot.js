@@ -182,9 +182,20 @@ async function refundCancelledMatch(matchId, match) {
       };
     }, undefined, false);
     if (!result.committed) {
-      const current = result.snapshot && result.snapshot.val ? result.snapshot.val() : {};
-      const alreadyMarked = !!(current && current.cancelRefunds && current.cancelRefunds[matchId]);
-      console.error(`[NotifyBot] Refund transaction not committed match=${matchId} uid=${uid} amount=${amount} reason=${transactionReason} alreadyMarked=${alreadyMarked}`);
+      if (transactionReason === 'marker-already-exists') {
+        const markerSnap = await userRef.child(`cancelRefunds/${matchId}`).get();
+        const marker = markerSnap.val() || {};
+        const existingTxId = safe(marker.transactionId, 128) || refundId;
+        const existingTxRef = db.ref(`transactions/${uid}/${existingTxId}`);
+        if (!(await existingTxRef.get()).exists()) {
+          await existingTxRef.set({ id: existingTxId, type: 'refund', amount, note: `Refund for cancelled tournament ${matchName(match)} #${safe(match.matchNo, 40)}`, matchId, ts: Number(marker.createdAt || Date.now()), status: 'success' });
+        }
+        refunded += amount;
+        players += 1;
+        console.log(`[NotifyBot] Refund already applied by another retry; history verified match=${matchId} uid=${uid} amount=${amount}`);
+        continue;
+      }
+      console.error(`[NotifyBot] Refund transaction not committed match=${matchId} uid=${uid} amount=${amount} reason=${transactionReason}`);
       continue;
     }
     await txRef.set({ id: refundId, type: 'refund', amount, note: `Refund for cancelled tournament ${matchName(match)} #${safe(match.matchNo, 40)}`, matchId, ts: Date.now(), status: 'success' });
