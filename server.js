@@ -1,3 +1,4 @@
+
 'use strict';
 const express = require('express');
 const multer = require('multer');
@@ -13,16 +14,22 @@ const securityMonitor = require('./security-monitor');
 const supportBot = require('./support-bot');
 const { ApiError, cleanType, cleanRef, isImageId } = require('./util');
 
+// Tournament verification
+const tournamentVerification = require('./tournament-verification');
+
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use((req, res, next) => { res.set('X-Content-Type-Options', 'nosniff'); next(); });
 app.use(express.json({ limit: '24kb', type: 'application/json' }));
 
-// ---- ZapUPI wallet payments (API key stays in Railway environment variables) ----
+// ---- ZapUPI wallet payments ----
 app.use('/api/payments/zapupi', zapupi.router);
 app.use('/api/notifications', adminEvents.router);
 app.use('/api/notifications', notificationApi.router);
+
+// ---- Tournament verification ----
+app.use('/api/tournament-verification', tournamentVerification.router);
 
 const uploadLimiter = rateLimit({ windowMs: 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false,
   handler: (req, res) => res.status(429).json({ success: false, error: 'rate_limited', message: 'Too many uploads. Wait a minute' }) });
