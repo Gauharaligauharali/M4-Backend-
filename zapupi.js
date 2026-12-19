@@ -5,7 +5,6 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const lib = require('./lib');
 const { ApiError } = require('./util');
-const referralAuto = require('./referral-auto');
 const { parsePaise, formatRupees, makeGatewayOrderId, validCustomDepositAmount, isLocalOrderId, isZapupiPaymentUrl, amountsMatch } = require('./zapupi-core');
 
 const router = express.Router();
@@ -33,6 +32,34 @@ function safeProviderText(value, limit = 160) {
   const secret = String(process.env.ZAPUPI_API_KEY || '').trim().replace(/^(["'])(.*)\1$/, '$2');
   if (secret) text = text.split(secret).join('[redacted]');
   return text.replace(/\b(zap[_ -]?key|api[_ -]?key|secret|token|authorization)\b\s*[:=]\s*[^,;\s]+/gi, '$1=[redacted]').slice(0, limit);
+}
+
+// ZapUPI integrations may name the optional QR response differently. Keep the
+// existing payment_url flow and expose whichever QR field the provider sends.
+function optionalText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 1000000);
+  }
+  return '';
+}
+
+function extractQrFields(gatewayOrder) {
+  const nested = gatewayOrder && gatewayOrder.data && typeof gatewayOrder.data === 'object' ? gatewayOrder.data : {};
+  const qrCode = optionalText(
+    gatewayOrder && gatewayOrder.qr_code,
+    gatewayOrder && gatewayOrder.qr,
+    gatewayOrder && gatewayOrder.payment_qr,
+    nested.qr_code,
+    nested.qr,
+    nested.payment_qr
+  );
+  const qrImageUrl = optionalText(
+    gatewayOrder && gatewayOrder.payment_image_url,
+    gatewayOrder && gatewayOrder.qr_image_url,
+    nested.payment_image_url,
+    nested.qr_image_url
+  );
+  return { qrCode, qrImageUrl };
 }
 
 function webhookUrl() {
@@ -128,9 +155,6 @@ async function creditOnce(orderId, order, remote) {
     const oldBalance = Number(current.deposited || 0);
     if (!Number.isFinite(oldBalance) || oldBalance < 0) return;
     current.deposited = Math.round((oldBalance + amount) * 100) / 100;
-    if (Object.keys(credited).length === 0 && !current.firstZapupiDepositOrderId) {
-      current.firstZapupiDepositOrderId = orderId;
-    }
     credited[orderId] = true;
     current.zapupiCreditedOrders = credited;
     return current;
@@ -160,23 +184,11 @@ async function creditOnce(orderId, order, remote) {
       id: txnId, type: 'deposit', amount, note: String(order.description || 'ZapUPI wallet top-up').slice(0, 100), ts: now, status: 'success',
     },
   });
-  try {
-    await referralAuto.processVerifiedDeposit(uid, orderId);
-  } catch (e) {
-    // Deposit remains successful. Referral reward is retried by later status/webhook checks.
-    console.error('[Referral] reward processing deferred:', e && e.message ? e.message : 'unknown error');
-  }
   return 'success';
 }
 
 async function reconcileOrder(orderId, order) {
-  if (order.status === 'success') {
-    // Retry an interrupted referral reward without touching or re-crediting the deposit.
-    try { await referralAuto.processVerifiedDeposit(order.uid, orderId); }
-    catch (e) { console.error('[Referral] reward retry deferred:', e && e.message ? e.message : 'unknown error'); }
-    return 'success';
-  }
-  if (order.status === 'failed' || order.status === 'test') return order.status;
+  if (order.status === 'success' || order.status === 'failed' || order.status === 'test') return order.status;
   const statusRequestId = String(order.gatewayOrderId || orderId);
   const result = await zapupiPost('order-status', { zap_key: apiKey(), order_id: statusRequestId });
   const remote = result.data;
@@ -253,6 +265,7 @@ router.post('/create-order', createLimiter, async (req, res, next) => {
     }
 
     const gatewayOrderId = String(gatewayOrder.order_id || providerOrderId).slice(0, 128);
+    const qr = extractQrFields(gatewayOrder);
     const orderMapUpdates = {};
     for (const externalId of new Set([providerOrderId, gatewayOrderId])) {
       const mappingKey = crypto.createHash('sha256').update(externalId).digest('hex');
@@ -263,10 +276,20 @@ router.post('/create-order', createLimiter, async (req, res, next) => {
       [`zapupiPayments/${orderId}/providerOrderId`]: providerOrderId,
       [`zapupiPayments/${orderId}/gatewayOrderId`]: gatewayOrderId,
       [`zapupiPayments/${orderId}/gatewayCreateTxnId`]: String(gatewayOrder.txn_id || '').slice(0, 100),
+      [`zapupiPayments/${orderId}/qrCode`]: qr.qrCode || null,
+      [`zapupiPayments/${orderId}/qrImageUrl`]: qr.qrImageUrl || null,
       [`zapupiPayments/${orderId}/updatedAt`]: Date.now(),
       ...orderMapUpdates,
     });
-    res.json({ success: true, orderId, paymentUrl: gatewayOrder.payment_url });
+    // Keep paymentUrl for existing Player versions and add optional QR fields
+    // for newer Players that render the provider QR inside the app.
+    res.json({
+      success: true,
+      orderId,
+      paymentUrl: gatewayOrder.payment_url,
+      qrCode: qr.qrCode || null,
+      qrImageUrl: qr.qrImageUrl || null,
+    });
   } catch (e) { next(e); }
 });
 
